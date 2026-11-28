@@ -711,7 +711,9 @@ fn convert(node: &Value) -> Value {
 	let media = &node["media"];
 	let still = &media["still"]["source"];
 	if still.is_object() {
-		let mut image = json_value!({ "source": source(still), "variants": {} });
+		// The sizes Reddit made, as the JSON API's `resolutions`: without them a
+		// client has only the original, which is often a 4032px or larger photo
+		let mut image = json_value!({ "source": source(still), "resolutions": renditions(&media["still"]), "variants": {} });
 		let mp4 = &media["animated"]["mp4_source"];
 		if mp4.is_object() {
 			image["variants"]["mp4"] = json_value!({ "source": source(mp4) });
@@ -736,7 +738,9 @@ fn convert(node: &Value) -> Value {
 			.filter_map(|item| {
 				let media = &item["media"];
 				let image = json_value!({ "u": media["url"], "gif": media["url"], "x": media["width"], "y": media["height"] });
-				Some((media["id"].as_str()?.to_string(), json_value!({ "m": media["mimetype"], "s": image })))
+				// Smaller sizes, as the JSON API's `p`
+				let sizes: Vec<Value> = renditions(media).iter().map(|r| json_value!({ "u": r["url"], "x": r["width"], "y": r["height"] })).collect();
+				Some((media["id"].as_str()?.to_string(), json_value!({ "m": media["mimetype"], "s": image, "p": sizes })))
 			})
 			.collect::<serde_json::Map<_, _>>()
 			.into();
@@ -770,6 +774,17 @@ fn source(media: &Value) -> Value {
 	json_value!({ "url": media["url"], "width": media["dimensions"]["width"], "height": media["dimensions"]["height"] })
 }
 
+/// The resized copies of a still or a gallery item, smallest first, in the
+/// JSON API's `{ url, width, height }`. Only the ones with a URL and a size.
+fn renditions(media: &Value) -> Vec<Value> {
+	["small", "medium", "large", "xlarge", "xxlarge", "xxxlarge"]
+		.iter()
+		.map(|size| &media[*size])
+		.filter(|r| r["url"].is_string() && r["dimensions"]["width"].is_number())
+		.map(source)
+		.collect()
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -793,6 +808,17 @@ mod tests {
 		assert!(after(&format!("?after={}", "a".repeat(MAX_CURSOR_LEN + 1))).is_err());
 		assert!(is_name("rust", false) && is_name("u_spez", false) && is_name("some-user", true));
 		assert!(!is_name("some-user", false) && !is_name("../x", true) && !is_name("", false));
+	}
+
+	#[test]
+	fn test_renditions() {
+		let size = |w: u32| json_value!({ "url": format!("https://preview.redd.it/a.jpg?width={w}&s=x"), "dimensions": { "width": w, "height": w } });
+		let still = json_value!({ "source": size(4032), "small": size(108), "xxxlarge": size(1080), "large": { "url": null } });
+		let sizes = renditions(&still);
+		assert_eq!(sizes.len(), 2);
+		assert_eq!(sizes[0]["width"], 108);
+		assert_eq!(sizes[1]["url"], "https://preview.redd.it/a.jpg?width=1080&s=x");
+		assert!(renditions(&json_value!({})).is_empty());
 	}
 
 	#[test]
