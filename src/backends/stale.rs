@@ -134,6 +134,11 @@ pub fn region_ignored() -> bool {
 	REGION_IGNORED.try_with(Cell::get).unwrap_or_default()
 }
 
+/// How old the oldest stale response on the current page is, in seconds.
+pub fn served_age_secs() -> Option<u64> {
+	SERVED_AGE.try_with(Cell::get).ok().flatten().map(|age| age.as_secs())
+}
+
 /// How old the oldest stale response on the current page is, e.g. "12 min ago".
 pub fn served_age() -> Option<String> {
 	let age = SERVED_AGE.try_with(Cell::get).ok().flatten()?.as_secs() / 60;

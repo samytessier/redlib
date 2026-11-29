@@ -8,7 +8,8 @@
 //!
 //! The raw route answers 404 unless `REDLIB_API_TOKEN` is set to a non-empty
 //! value, and then requires `Authorization: Bearer $REDLIB_API_TOKEN`.
-//! Every response is JSON with `Cache-Control: no-store`; failures are
+//! Every response is JSON with `Cache-Control: no-store`; one served from the
+//! stale cache carries `X-Redlib-Stale-Age: <seconds>`; failures are
 //! `{"error": <code>, "status": <http status>}`.
 //!
 //! This file is the whole feature apart from `pub mod api;` in `lib.rs` and two
@@ -50,7 +51,17 @@ pub async fn raw(req: Request<Body>) -> Result<Response<Body>, String> {
 	};
 
 	Ok(match json(target, false).await {
-		Ok(value) => respond(200, &value),
+		Ok(value) => {
+			let mut res = respond(200, &value);
+			// Reddit refused and every backend failed, so this is the stale
+			// cache's last good copy: say how old, so a client never shows it as new.
+			if let Some(age) = crate::backends::stale::served_age_secs() {
+				if let Ok(v) = header::HeaderValue::from_str(&age.to_string()) {
+					res.headers_mut().insert("x-redlib-stale-age", v);
+				}
+			}
+			res
+		}
 		Err(msg) => {
 			let e = classify(&msg);
 			warn!("api: {} for {}: {msg}", e.0, req.uri().path());
