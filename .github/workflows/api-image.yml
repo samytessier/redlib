@@ -1,72 +1,135 @@
-# Fork-only: tests src/api.rs, then builds the arm64 image from Dockerfile.distroless (Nachtalb fork base)
-# and pushes it to ghcr.io/samytessier/redlib:sha-<7>. The inherited upstream
-# workflows are disabled in the repo settings rather than edited, so rebases stay clean.
+# Fork-only. Builds the arm64 image the Pi runs (raspberry-tinyscience, stacks/redlib) from this
+# branch merged with Nachtalb's latest main, so Nachtalb's fixes for Reddit's changes reach the Pi
+# without anyone rebasing by hand. The merge is made here and never pushed: this branch keeps only
+# our own commits (src/api.rs and this file) on top of Nachtalb's history.
+#
+# Daily, on a push and by hand. Skips when that pair of commits was already built. Tags:
+#   api-<nachtalb7>-<ours7>  the build itself; the Pi pins this
+#   api-latest               the newest, which the Pi's redlib-update job tests before pinning
+# Keeps the newest 10 versions in the registry. A merge that conflicts fails the run, which
+# GitHub emails about; then rebase this branch onto nachtalb/main by hand.
+# The inherited upstream workflows are disabled in the repo settings rather than edited.
 name: API image
 
 on:
   push:
     branches: [main]
+  schedule:
+    - cron: '17 3 * * *'
   workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if this pair of commits was built already
+        type: boolean
+        default: false
 
 permissions:
   contents: read
   packages: write
 
 concurrency:
-  group: api-image-${{ github.ref }}
-  cancel-in-progress: true
+  group: api-image
+  cancel-in-progress: false
 
 env:
   IMAGE: ghcr.io/samytessier/redlib
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    name: cargo test (api)
-    runs-on: ubuntu-24.04-arm
+  merge:
+    name: merge Nachtalb's main
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.pair.outputs.tag }}
+      build: ${{ steps.pair.outputs.build }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: pair
+        env:
+          FORCE: ${{ inputs.force }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git remote add nachtalb https://github.com/Nachtalb/redlib.git
+          git fetch -q nachtalb main
+          tag="api-$(git rev-parse --short=7 nachtalb/main)-$(git rev-parse --short=7 HEAD)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin >/dev/null
+          if [[ $FORCE != true ]] && docker manifest inspect "$IMAGE:$tag" >/dev/null 2>&1; then
+            echo "$tag is built already"; echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.pair.outputs.build == 'true'
+        run: |
+          git -c user.name=ci -c user.email=ci@localhost merge --no-edit nachtalb/main
+          git archive --format=tar HEAD > ../merged.tar
+          mv ../merged.tar .
+      - if: steps.pair.outputs.build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: merged
+          path: merged.tar
+          retention-days: 1
 
+  test:
+    name: cargo test (api)
+    needs: merge
+    if: needs.merge.outputs.build == 'true'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: merged
+      - run: tar -xf merged.tar && rm merged.tar
       - uses: dtolnay/rust-toolchain@stable
-
       - uses: Swatinem/rust-cache@v2
-
       # BoringSSL (via wreq) builds with cmake and bindgen
-      - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev
-
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev
       # Only the API tests: the rest of the suite calls Reddit, which blocks runner IPs
-      - name: Run API tests
-        run: "cargo test --locked --lib api::"
+      - run: "cargo test --locked --lib api::"
 
   image:
     name: build and push image
-    needs: test
+    needs: [merge, test]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-
+      - uses: actions/download-artifact@v4
+        with:
+          name: merged
+      - run: tar -xf merged.tar && rm merged.tar
       - uses: docker/setup-buildx-action@v3
-
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.IMAGE }}
-          tags: type=sha
-
       - uses: docker/build-push-action@v6
         with:
           context: .
           file: Dockerfile.distroless
           platforms: linux/arm64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          # No attestation manifests: each would be one more untagged version in the registry.
+          provenance: false
+          sbom: false
+          tags: |
+            ${{ env.IMAGE }}:${{ needs.merge.outputs.tag }}
+            ${{ env.IMAGE }}:api-latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            link.samyt.redlib.tag=${{ needs.merge.outputs.tag }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  prune:
+    name: keep the newest 10 versions
+    needs: image
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/delete-package-versions@v5
+        with:
+          package-name: redlib
+          package-type: container
+          min-versions-to-keep: 10
