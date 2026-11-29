@@ -327,7 +327,7 @@ mod tests {
 		assert_eq!(res.status(), 403);
 		assert_eq!(res.headers()[header::CONTENT_TYPE], "application/json");
 		assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
-		let body = hyper::body::to_bytes(res.into_body()).await.unwrap();
+		let body = res.into_body().collect_bytes().await.unwrap();
 		assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json_value!({ "error": "private", "status": 403 }));
 	}
 
@@ -336,7 +336,7 @@ mod tests {
 		let res = health(Request::new(Body::empty())).await.unwrap();
 		assert_eq!(res.status(), 200);
 		assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
-		let body = hyper::body::to_bytes(res.into_body()).await.unwrap();
+		let body = res.into_body().collect_bytes().await.unwrap();
 		assert_eq!(&body[..], br#"{"ok":true}"#);
 	}
 }
